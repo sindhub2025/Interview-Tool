@@ -201,6 +201,9 @@ class TranscriptPanel(QScrollArea):
     """
 
     latest_question_changed = pyqtSignal(str)
+    # (segment, text, is_new_segment, is_normalized) lets the active question
+    # distinguish a new utterance from in-place edits and normalized updates.
+    active_question_changed = pyqtSignal(object, str, bool, bool)
     speaker_normalize_requested = pyqtSignal(object, str)
     speaker_send_requested = pyqtSignal(object, str)
     speaker_text_edited = pyqtSignal(object, str)
@@ -246,16 +249,28 @@ class TranscriptPanel(QScrollArea):
             bubble.send_requested.connect(self.speaker_send_requested.emit)
             bubble.text_edited.connect(self.speaker_text_edited.emit)
             self._bubbles_by_segment_id[id(segment)] = bubble
-            self.latest_question_changed.emit(str(getattr(segment, "text", "")).strip())
+            text = str(getattr(segment, "text", "")).strip()
+            self.latest_question_changed.emit(text)
+            self.active_question_changed.emit(segment, text, True, False)
         # Insert before the trailing stretch (last item)
         self._layout.insertWidget(self._layout.count() - 1, bubble)
         if self._auto_scroll:
             QTimer.singleShot(50, self._scroll_to_bottom)
 
-    def set_segment_text(self, segment: TranscriptSegment, text: str) -> None:
+    def set_segment_text(
+        self,
+        segment: TranscriptSegment,
+        text: str,
+        *,
+        update_primary: bool = True,
+        normalized: bool = False,
+    ) -> None:
         bubble = self._bubbles_by_segment_id.get(id(segment))
         if self._is_question_source(getattr(segment, "source", "")):
-            self.latest_question_changed.emit(str(text).strip())
+            cleaned = str(text).strip()
+            self.latest_question_changed.emit(cleaned)
+            if update_primary or normalized:
+                self.active_question_changed.emit(segment, cleaned, False, normalized)
         if bubble is None:
             return
         bubble.set_segment_text(text)
@@ -295,6 +310,7 @@ class TranscriptPanel(QScrollArea):
         self._segments.clear()
         self._bubbles_by_segment_id.clear()
         self.latest_question_changed.emit("")
+        self.active_question_changed.emit(None, "", True, False)
         while self._layout.count() > 1:  # keep the stretch
             item = self._layout.takeAt(0)
             if item and item.widget():

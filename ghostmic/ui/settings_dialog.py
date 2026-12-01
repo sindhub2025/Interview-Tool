@@ -10,26 +10,30 @@ consistent margins.
 
 from __future__ import annotations
 
+import copy
 import sys
 from typing import Any, Dict
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QSettings, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
+    QGraphicsOpacityEffect,
+    QStackedWidget,
     QSlider,
     QSpinBox,
-    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -59,6 +63,94 @@ QGroupBox::title {
 }
 """
 
+_SETTING_DESCRIPTIONS = {
+    "Language:": "Choose the language used to interpret speech, or let GhostMic detect it.",
+    "Stealth mode:": "Hide this window from screen capture when the operating system supports it.",
+    "Toggle recording:": "Keyboard shortcut to start or stop audio capture.",
+    "Toggle window:": "Keyboard shortcut to show or hide the main window.",
+    "Generate AI response:": "Keyboard shortcut to request an answer from the configured provider.",
+    "Copy response:": "Copy the latest generated answer to the clipboard.",
+    "Clear transcript:": "Remove the current transcript from the session.",
+    "Win+H dictation:": "Shortcut used to capture Windows dictation text.",
+    "Screenshot-to-email:": "Capture the desktop and send it with the configured Gmail account.",
+    "Quit app:": "Keyboard shortcut to close GhostMic.",
+    "Recipient:": "Email address that receives desktop screenshots.",
+    "Subject:": "Subject line used for screenshot emails.",
+    "Message:": "Message included with each screenshot email.",
+    "OAuth JSON:": "Path to your Gmail desktop OAuth credentials file.",
+    "Commit idle:": "Wait this long after dictation stops before committing its text.",
+    "Microphone:": "Audio device used to capture your voice.",
+    "System audio (loopback):": "Audio device used to capture sound playing on this computer.",
+    "Whisper model:": "Choose the local speech recognition model. Larger models can be more accurate and slower.",
+    "Compute type:": "Select the numeric format used by the transcription model.",
+    "Beam size:": "Higher values can improve recognition while using more compute.",
+    "Cloud fallback:": "Use your configured AI provider if local transcription is unavailable.",
+    "Backend:": "Select which AI provider GhostMic uses for generated responses.",
+    "Groq API key:": "Your key is stored in the local app configuration and sent only to Groq.",
+    "Groq model:": "Model used by Groq to generate interview responses.",
+    "OpenAI API key:": "Your key is stored in the local app configuration and sent only to OpenAI.",
+    "OpenAI model:": "Model used by OpenAI to generate interview responses.",
+    "Trigger mode:": "Choose whether responses start automatically, manually, or continuously.",
+    "Temperature:": "Lower values are more consistent; higher values allow more variation.",
+    "System prompt:": "Instructions that guide the style and content of generated responses.",
+    "Session context:": "Add a short description of the role, company, or interview.",
+    "Resume context:": "Allow answers to use information from the active resume profile.",
+    "Person name:": "Name associated with the active resume profile.",
+    "Target role:": "Role to tailor resume context and answers toward.",
+    "Experience:": "Briefly summarize relevant years of experience.",
+    "Opacity:": "Adjust how much of the window underneath GhostMic remains visible.",
+    "Window width:": "Set the main window width in pixels.",
+    "Window height:": "Set the main window height in pixels.",
+    "Font size:": "Set the default text size in the main response panel.",
+    "Connection:": "Shows the result of the latest live check for the selected provider.",
+    "Reading font size:": "Set the large text size shown in the teleprompter reading view.",
+    "Scroll speed:": "Set the teleprompter's automatic scrolling rate.",
+    "Reading width:": "Choose how wide the text column appears while reading.",
+    "Line spacing:": "Set the vertical space between lines in the reading view.",
+    "Supabase URL:": "Project URL used by the browser input connection.",
+    "Client API Key:": "Public client key used to authenticate browser input requests.",
+    "Sender Webpage URL:": "Address of the browser page used to send text to GhostMic.",
+    "Max in-memory messages:": "Limit how many browser messages are kept in the current session.",
+    "Enable desktop screenshot capture and Gmail delivery": "Turn screenshot email delivery on or off.",
+    "Enable Win+H dictation capture": "Capture text entered through Windows voice dictation.",
+    "Use uploaded resume as context for resume-related questions": "Add your active resume profile to relevant AI responses.",
+    "Enable remote Browser Input panel": "Receive transcript text from the paired browser sender.",
+}
+
+
+class _DescriptiveFormLayout(QFormLayout):
+    """QFormLayout that places concise help text under setting labels."""
+
+    def addRow(self, *args) -> None:  # noqa: N802 - Qt API name
+        if len(args) == 2 and isinstance(args[0], str) and args[0] in _SETTING_DESCRIPTIONS:
+            label = QWidget()
+            column = QVBoxLayout(label)
+            column.setContentsMargins(0, 0, 8, 0)
+            column.setSpacing(2)
+            title = QLabel(args[0])
+            detail = QLabel(_SETTING_DESCRIPTIONS[args[0]])
+            detail.setWordWrap(True)
+            detail.setStyleSheet("color: #8b949e; font-size: 9pt;")
+            column.addWidget(title)
+            column.addWidget(detail)
+            super().addRow(label, args[1])
+            return
+        if len(args) == 1 and isinstance(args[0], QCheckBox):
+            description = _SETTING_DESCRIPTIONS.get(args[0].text())
+            if description:
+                row = QWidget()
+                column = QVBoxLayout(row)
+                column.setContentsMargins(0, 0, 0, 0)
+                column.setSpacing(2)
+                detail = QLabel(description)
+                detail.setWordWrap(True)
+                detail.setStyleSheet("color: #8b949e; font-size: 9pt;")
+                column.addWidget(args[0])
+                column.addWidget(detail)
+                super().addRow(row)
+                return
+        super().addRow(*args)
+
 
 # ══════════════════════════════════════════════════════════════════════
 # Helpers
@@ -76,7 +168,7 @@ def _scrollable(inner: QWidget) -> QScrollArea:
 def _make_group(title: str) -> tuple[QGroupBox, QFormLayout]:
     """Return a titled QGroupBox with a QFormLayout ready for addRow."""
     grp = QGroupBox(title)
-    form = QFormLayout()
+    form = _DescriptiveFormLayout()
     form.setSpacing(_GROUP_SPACING)
     form.setContentsMargins(12, 12, 12, 12)
     grp.setLayout(form)
@@ -136,12 +228,14 @@ class SettingsDialog(QDialog):
             self._config.get("ai", {}).get("expose_openai_provider", False)
         )
         self.setWindowTitle("GhostMic — Settings")
-        self.setMinimumSize(540, 480)
+        self.setMinimumSize(820, 580)
         self.setStyleSheet(MAIN_STYLE + _SETTINGS_QSS)
         self._stealth_enabled_check = QCheckBox("Hide from Windows capture (stealth mode)")
         self._stealth_enabled_check.setChecked(True)
         self._build_ui()
         self._load_values()
+        self._connect_change_tracking()
+        self._set_dirty(False)
         self._stealth_enabled_check.toggled.connect(lambda _checked: self._apply_stealth())
         # Apply stealth after the dialog has a valid HWND
         QTimer.singleShot(100, self._apply_stealth)
@@ -152,25 +246,125 @@ class SettingsDialog(QDialog):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setSpacing(8)
+        layout.setSpacing(12)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        nav_panel = QWidget()
+        nav_panel.setFixedWidth(205)
+        nav = QVBoxLayout(nav_panel)
+        nav.setContentsMargins(8, 10, 8, 10)
+        nav.setSpacing(5)
+        nav_title = QLabel("SETTINGS")
+        nav_title.setStyleSheet("font-size: 9pt; font-weight: 700; color: #8b949e; padding: 4px 8px;")
+        nav.addWidget(nav_title)
+        self._settings_stack = QStackedWidget()
+        self._section_buttons: dict[str, QPushButton] = {}
+        self._section_pages: dict[str, QWidget] = {}
+        sections = [
+            ("BASIC", [("General", self._make_general_tab), ("Audio & Transcription", self._make_audio_tab), ("Appearance", self._make_appearance_tab)]),
+            ("ADVANCED", [("AI Providers", self._make_ai_tab), ("Resume", self._make_resume_tab), ("Browser Input", self._make_browser_input_tab)]),
+            ("OTHER", [("About", self._make_about_tab)]),
+        ]
+        for heading, items in sections:
+            section_title = QLabel(heading)
+            section_title.setStyleSheet("font-size: 8pt; font-weight: 700; color: #6e7681; padding: 12px 8px 3px;")
+            nav.addWidget(section_title)
+            for name, builder in items:
+                button = QPushButton(name)
+                button.setCheckable(True)
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.setStyleSheet(
+                    "QPushButton { text-align: left; padding: 8px 10px; border: 0; border-radius: 5px; }"
+                    "QPushButton:checked { background: rgba(88,166,255,0.18); color: #dce7ff; font-weight: 600; }"
+                )
+                page = builder()
+                index = self._settings_stack.addWidget(page)
+                self._section_pages[name] = page
+                self._section_buttons[name] = button
+                button.clicked.connect(lambda _checked=False, n=name, i=index: self._select_section(n, i))
+                nav.addWidget(button)
+        nav.addStretch()
+        self._section_status = QLabel("All changes saved")
+        self._section_status.setStyleSheet("color: #3fb950; font-size: 9pt; padding: 5px 8px;")
+        nav.addWidget(self._section_status)
+        body.addWidget(nav_panel)
+        body.addWidget(self._settings_stack, 1)
+        layout.addLayout(body, 1)
 
-        tabs = QTabWidget()
-        tabs.addTab(self._make_general_tab(), "General")
-        tabs.addTab(self._make_audio_tab(), "Audio & Transcription")
-        tabs.addTab(self._make_ai_tab(), "AI")
-        tabs.addTab(self._make_appearance_tab(), "Appearance")
-        tabs.addTab(self._make_resume_tab(), "Resume")
-        tabs.addTab(self._make_browser_input_tab(), "Browser Input")
-        tabs.addTab(self._make_about_tab(), "About")
-        layout.addWidget(tabs)
+        footer = QHBoxLayout()
+        self._unsaved_warning = QLabel("You have unsaved changes")
+        self._unsaved_warning.setStyleSheet("color: #d29922; font-size: 9pt;")
+        self._unsaved_warning.hide()
+        footer.addWidget(self._unsaved_warning)
+        footer.addStretch()
+        self._save_button = QPushButton("Save Changes")
+        self._save_button.setDefault(True)
+        self._save_button.clicked.connect(self._save)
+        self._cancel_button = QPushButton("Cancel")
+        self._cancel_button.clicked.connect(self.reject)
+        footer.addWidget(self._save_button)
+        footer.addWidget(self._cancel_button)
+        layout.addLayout(footer)
+        saved_section = QSettings("GhostMic", "GhostMic").value("settings/last_section", "General")
+        if saved_section not in self._section_pages:
+            saved_section = "General"
+        self._select_section(saved_section, list(self._section_pages).index(saved_section))
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
+    def _select_section(self, name: str, index: int) -> None:
+        self._settings_stack.setCurrentIndex(index)
+        for section_name, button in self._section_buttons.items():
+            button.setChecked(section_name == name)
+        QSettings("GhostMic", "GhostMic").setValue("settings/last_section", name)
+
+    def _connect_change_tracking(self) -> None:
+        for widget_type, signal_name in (
+            (QLineEdit, "textChanged"), (QTextEdit, "textChanged"),
+            (QComboBox, "currentIndexChanged"), (QCheckBox, "toggled"),
+            (QSlider, "valueChanged"), (QSpinBox, "valueChanged"),
+            (QDoubleSpinBox, "valueChanged"),
+        ):
+            for control in self.findChildren(widget_type):
+                getattr(control, signal_name).connect(self._mark_dirty)
+
+    def _mark_dirty(self, *_args) -> None:
+        self._set_dirty(True)
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self._dirty = dirty
+        self._section_status.setText("Unsaved changes" if dirty else "All changes saved")
+        self._section_status.setStyleSheet(
+            "color: #d29922; font-size: 9pt; padding: 5px 8px;" if dirty
+            else "color: #3fb950; font-size: 9pt; padding: 5px 8px;"
         )
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self._unsaved_warning.setVisible(dirty)
+
+    def _confirm_discard(self) -> bool:
+        if not getattr(self, "_dirty", False):
+            return True
+        answer = QMessageBox.question(
+            self, "Discard unsaved changes?",
+            "Your settings have changed. Discard these unsaved changes?",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Discard
+
+    def reject(self) -> None:
+        if getattr(self, "_api_worker", None) and self._api_worker.isRunning():
+            self._section_status.setText("Wait for the connection test to finish")
+            return
+        if self._confirm_discard():
+            super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API name
+        if getattr(self, "_api_worker", None) and self._api_worker.isRunning():
+            self._section_status.setText("Wait for the connection test to finish")
+            event.ignore()
+            return
+        if self._confirm_discard():
+            event.accept()
+        else:
+            event.ignore()
 
     # ── Tab: General ──────────────────────────────────────────────────
 
@@ -404,6 +598,21 @@ class SettingsDialog(QDialog):
             form_prov.addRow("OpenAI API key:", openai_key_row)
             form_prov.addRow("OpenAI model:", self._openai_model_combo)
 
+        self._provider_status = QLabel("Not tested")
+        self._provider_status.setStyleSheet("color: #8b949e; font-size: 9pt;")
+        self._test_connection_btn = QPushButton("Test Connection")
+        self._test_connection_btn.clicked.connect(self._test_provider_connection)
+        connection_row = QWidget()
+        connection_layout = QHBoxLayout(connection_row)
+        connection_layout.setContentsMargins(0, 0, 0, 0)
+        connection_layout.addWidget(self._provider_status)
+        connection_layout.addStretch()
+        connection_layout.addWidget(self._test_connection_btn)
+        form_prov.addRow("Connection:", connection_row)
+        self._backend_combo.currentIndexChanged.connect(self._update_provider_status)
+        self._groq_api_key_edit.textChanged.connect(self._update_provider_status)
+        self._openai_api_key_edit.textChanged.connect(self._update_provider_status)
+
         outer.addWidget(grp_prov)
 
         # ── Generation ────────────────────────────────────────────────
@@ -587,8 +796,146 @@ class SettingsDialog(QDialog):
 
         outer.addWidget(grp_type)
 
+        # ── Teleprompter ──────────────────────────────────────────────
+        grp_tp, form_tp = _make_group("Teleprompter")
+        self._tp_font_spin = QSpinBox()
+        self._tp_font_spin.setRange(16, 40)
+        form_tp.addRow("Reading font size:", self._tp_font_spin)
+        self._tp_speed_spin = QDoubleSpinBox()
+        self._tp_speed_spin.setRange(0.5, 5.0)
+        self._tp_speed_spin.setSingleStep(0.25)
+        self._tp_speed_spin.setSuffix("×")
+        form_tp.addRow("Scroll speed:", self._tp_speed_spin)
+        self._tp_line_spacing_spin = QDoubleSpinBox()
+        self._tp_line_spacing_spin.setRange(1.0, 2.5)
+        self._tp_line_spacing_spin.setSingleStep(0.1)
+        self._tp_line_spacing_spin.setSuffix("×")
+        form_tp.addRow("Line spacing:", self._tp_line_spacing_spin)
+        self._tp_width_combo = QComboBox()
+        self._tp_width_combo.addItems(["comfortable", "wide", "full"])
+        form_tp.addRow("Reading width:", self._tp_width_combo)
+        outer.addWidget(grp_tp)
+
+        grp_preview, _ = _make_group("Live Preview")
+        preview_layout = QVBoxLayout()
+        preview_layout.setContentsMargins(14, 14, 14, 14)
+        preview_layout.setSpacing(8)
+        self._appearance_preview = QWidget()
+        self._appearance_preview.setStyleSheet(
+            "background: #101820; border: 1px solid #344454; border-radius: 8px; color: #e6edf3;"
+        )
+        self._appearance_preview_effect = QGraphicsOpacityEffect(self._appearance_preview)
+        self._appearance_preview.setGraphicsEffect(self._appearance_preview_effect)
+        preview_card_layout = QVBoxLayout(self._appearance_preview)
+        preview_card_layout.setContentsMargins(14, 12, 14, 12)
+        self._preview_heading = QLabel("Sample response")
+        self._preview_heading.setStyleSheet("font-weight: 700; color: #79c0ff; border: 0; background: transparent;")
+        self._preview_body = QLabel(
+            "I would start by clarifying the goal, then explain the tradeoffs and how I would measure the result."
+        )
+        self._preview_body.setWordWrap(True)
+        self._preview_body.setStyleSheet("border: 0; background: transparent;")
+        self._preview_tp_body = QLabel(
+            "Teleprompter reading view\nKeep the answer clear, concise, and easy to follow while speaking."
+        )
+        self._preview_tp_body.setWordWrap(True)
+        self._preview_tp_body.setStyleSheet(
+            "color: #e6edf3; border-top: 1px solid #344454; padding-top: 8px; background: transparent;"
+        )
+        preview_card_layout.addWidget(self._preview_heading)
+        preview_card_layout.addWidget(self._preview_body)
+        preview_card_layout.addWidget(self._preview_tp_body)
+        preview_layout.addWidget(self._appearance_preview)
+        preview_note = QLabel("Opacity, response text size, and teleprompter reading preferences update here as you edit.")
+        preview_note.setWordWrap(True)
+        preview_note.setStyleSheet("color: #8b949e; font-size: 9pt;")
+        preview_layout.addWidget(preview_note)
+        grp_preview.setLayout(preview_layout)
+        outer.addWidget(grp_preview)
+        for signal in (
+            self._opacity_slider.valueChanged,
+            self._font_spin.valueChanged,
+            self._tp_font_spin.valueChanged,
+            self._tp_speed_spin.valueChanged,
+            self._tp_line_spacing_spin.valueChanged,
+            self._tp_width_combo.currentIndexChanged,
+        ):
+            signal.connect(self._update_appearance_preview)
+
         outer.addStretch()
         return _scrollable(page)
+
+    def _update_appearance_preview(self, *_args) -> None:
+        if not hasattr(self, "_appearance_preview"):
+            return
+        self._appearance_preview_effect.setOpacity(self._opacity_slider.value() / 100.0)
+        self._preview_body.setStyleSheet(
+            f"font-size: {self._font_spin.value()}pt; border: 0; background: transparent;"
+        )
+        tp_width = {"comfortable": 440, "wide": 620, "full": 900}.get(
+            self._tp_width_combo.currentText(), 440
+        )
+        self._preview_tp_body.setMaximumWidth(tp_width)
+        self._preview_tp_body.setStyleSheet(
+            f"color: #e6edf3; font-size: {self._tp_font_spin.value()}pt; "
+            "border-top: 1px solid #344454; padding-top: 8px; background: transparent;"
+        )
+        self._preview_heading.setText(
+            f"Teleprompter preview · {self._tp_font_spin.value()} pt · "
+            f"{self._tp_speed_spin.value():g}× speed · "
+            f"{self._tp_line_spacing_spin.value():g}× spacing · {self._tp_width_combo.currentText()} width"
+        )
+
+    def _current_ai_config(self) -> dict:
+        config = copy.deepcopy(self._config.get("ai", {}))
+        backend = self._backend_combo.currentText() or "groq"
+        config["backend"] = backend
+        config["main_backend"] = backend
+        config["groq_api_key"] = self._groq_api_key_edit.text().strip()
+        config["groq_model"] = self._groq_model_combo.currentText()
+        if self._expose_openai_provider:
+            config["openai_api_key"] = self._openai_api_key_edit.text().strip()
+            config["openai_model"] = self._openai_model_combo.currentText()
+        return config
+
+    def _update_provider_status(self, *_args) -> None:
+        backend = self._backend_combo.currentText() or "groq"
+        api_key = (
+            self._openai_api_key_edit.text().strip()
+            if backend == "openai" else self._groq_api_key_edit.text().strip()
+        )
+        if not api_key:
+            self._provider_status.setText("Missing API key")
+            self._provider_status.setStyleSheet("color: #f85149; font-size: 9pt;")
+        else:
+            self._provider_status.setText("Ready to test")
+            self._provider_status.setStyleSheet("color: #d29922; font-size: 9pt;")
+
+    def _test_provider_connection(self) -> None:
+        if getattr(self, "_api_worker", None) and self._api_worker.isRunning():
+            return
+        config = self._current_ai_config()
+        self._provider_status.setText("Connecting…")
+        self._provider_status.setStyleSheet("color: #d29922; font-size: 9pt;")
+        self._test_connection_btn.setEnabled(False)
+        self._api_worker = ApiConnectivityWorker(config, parent=self)
+        self._api_worker.result_ready.connect(self._on_provider_test_result)
+        self._api_worker.finished.connect(self._on_provider_test_finished)
+        self._save_button.setEnabled(False)
+        self._cancel_button.setEnabled(False)
+        self._api_worker.start()
+
+    def _on_provider_test_finished(self) -> None:
+        self._test_connection_btn.setEnabled(True)
+        self._save_button.setEnabled(True)
+        self._cancel_button.setEnabled(True)
+
+    def _on_provider_test_result(self, success: bool, backend: str, message: str) -> None:
+        state = "Connected" if success else "Connection failed"
+        self._provider_status.setText(f"{state} · {backend.title()}: {message[:120]}")
+        color = "#3fb950" if success else "#f85149"
+        self._provider_status.setStyleSheet(f"color: {color}; font-size: 9pt;")
+        self._provider_status.setToolTip(message)
 
     # ── Tab: Browser Input ────────────────────────────────────────────
 
@@ -791,6 +1138,16 @@ class SettingsDialog(QDialog):
         self._width_spin.setValue(ui.get("window_width", 420))
         self._height_spin.setValue(ui.get("window_height", 650))
         self._stealth_enabled_check.setChecked(bool(ui.get("stealth_enabled", True)))
+        teleprompter = ui.get("teleprompter", {})
+        self._tp_font_spin.setValue(int(teleprompter.get("font_size", 24)))
+        self._tp_speed_spin.setValue(float(teleprompter.get("scroll_speed", 2.0)))
+        self._tp_line_spacing_spin.setValue(float(teleprompter.get("line_spacing", 1.45)))
+        tp_width = str(teleprompter.get("reading_width", "comfortable"))
+        tp_width_idx = self._tp_width_combo.findText(tp_width)
+        if tp_width_idx >= 0:
+            self._tp_width_combo.setCurrentIndex(tp_width_idx)
+        self._update_appearance_preview()
+        self._update_provider_status()
 
         # Browser Input
         bb = self._config.get("browser_bridge", {})
@@ -801,7 +1158,7 @@ class SettingsDialog(QDialog):
         self._bb_max_messages_spin.setValue(int(bb.get("max_messages", 100)))
 
     def _save(self) -> None:
-        cfg = dict(self._config)
+        cfg = copy.deepcopy(self._config)
 
         # General / hotkeys
         cfg.setdefault("hotkeys", {})
@@ -900,6 +1257,16 @@ class SettingsDialog(QDialog):
         cfg["ui"]["window_width"] = self._width_spin.value()
         cfg["ui"]["window_height"] = self._height_spin.value()
         cfg["ui"]["stealth_enabled"] = self._stealth_enabled_check.isChecked()
+        cfg["ui"]["teleprompter"] = {
+            "font_size": self._tp_font_spin.value(),
+            "scroll_speed": self._tp_speed_spin.value(),
+            "line_spacing": self._tp_line_spacing_spin.value(),
+            "reading_width": self._tp_width_combo.currentText(),
+        }
+        cfg["ui"]["last_settings_section"] = self._settings_stack.currentWidget().objectName() or next(
+            (name for name, page in self._section_pages.items() if page is self._settings_stack.currentWidget()),
+            "General",
+        )
 
         # Browser Input
         cfg.setdefault("browser_bridge", {})
@@ -910,6 +1277,8 @@ class SettingsDialog(QDialog):
         cfg["browser_bridge"]["max_messages"] = int(self._bb_max_messages_spin.value())
 
         self.settings_saved.emit(cfg)
+        self._config = cfg
+        self._set_dirty(False)
         self.accept()
 
     # ------------------------------------------------------------------

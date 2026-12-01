@@ -1200,7 +1200,20 @@ class GhostMicApp:
         normalized = ensure_question_format(clean_text(str(normalized_text or "")))
         display_question = normalized or ensure_question_format(clean_text(str(base_question or "")))
         if display_question:
-            self._window.set_current_question_text(display_question)
+            current_raw = str(getattr(self._window, "_latest_raw_question_text", "") or "").strip()
+            current_display = str(getattr(self._window, "_latest_question_text", "") or "").strip()
+            canonical = self._window._canonical_question
+            if current_raw and canonical(base_question) not in {
+                canonical(current_raw), canonical(current_display)
+            }:
+                self._logger.debug("Skipping stale follow-up refresh for %r", base_question)
+                return
+            self._window.set_current_question_text(
+                display_question,
+                state="normalized",
+                raw_text=current_raw or base_question,
+                expected_raw_text=current_raw or None,
+            )
 
         cleaned_follow_ups: List[str] = []
         seen: set[str] = set()
@@ -1314,6 +1327,8 @@ class GhostMicApp:
             ai_cfg = self._config.get("ai", {})
             self._model_ready = False
             self._model_error_message = None
+            if self._window:
+                self._window.set_whisper_ready(False)
 
             # Create the transcription thread first so it can receive the model
             # as soon as the background Whisper loader finishes.
@@ -1365,6 +1380,8 @@ class GhostMicApp:
             self._model_loader = None
             self._model_loader_thread = None
             self._logger.warning("Whisper startup failed: %s", exc)
+            if self._window:
+                self._window.set_whisper_ready(False)
 
     def _on_model_loader_progress(self, message: str) -> None:
         text = str(message)
@@ -1388,6 +1405,7 @@ class GhostMicApp:
         self._model_error_message = None
         self._logger.info("Whisper model ready.")
         if self._window:
+            self._window.set_whisper_ready(True)
             self._window.controls.set_status("Whisper model ready", "#3fb950")
 
     def _on_model_loader_error(self, detail: str) -> None:
@@ -1398,6 +1416,7 @@ class GhostMicApp:
         self._model_loader_thread = None
         self._logger.warning("Whisper model load failed: %s", message)
         if self._window:
+            self._window.set_whisper_ready(False)
             self._window.controls.set_status(
                 "Whisper model failed to load. See AI panel/logs.",
                 "#f85149",
@@ -2975,6 +2994,8 @@ class GhostMicApp:
         was_mic_recording = bool(self._mic_recording_active)
 
         self._config = new_config
+        from ghostmic.ui.teleprompter_preferences import TeleprompterPreferences
+        self._teleprompter_prefs = TeleprompterPreferences.load_from_config(new_config)
         _save_config(new_config, self._config_path)
         if self._window:
             self._window.update_config(new_config)
@@ -3217,11 +3238,8 @@ class GhostMicApp:
     # ------------------------------------------------------------------
 
     def _notify_screenshot_status(self, title: str, message: str) -> None:
-        if self._tray:
-            try:
-                self._tray.showMessage(title, message)
-            except Exception:
-                pass
+        # Keep feedback in the app status bar; tray toasts appear as a generic
+        # Python system notification on Windows.
         if self._window:
             self._window.controls.set_status(message, "#58a6ff")
 
@@ -3575,7 +3593,12 @@ class GhostMicApp:
 
         displayed_segment.text = normalized_text
         displayed_segment.normalized_text = normalized_text
-        self._window.transcript_panel.set_segment_text(displayed_segment, normalized_text)
+        self._window.transcript_panel.set_segment_text(
+            displayed_segment,
+            normalized_text,
+            update_primary=False,
+            normalized=True,
+        )
 
     def _register_normalized_segment(self, normalized_segment) -> None:
         segment_id = str(getattr(normalized_segment, "segment_id", "")).strip()
@@ -3928,6 +3951,14 @@ class GhostMicApp:
         with self._transcript_lock:
             segment.text = cleaned
         if self._window and self._segment_is_question_source(segment):
+            if getattr(self._window, "_active_question_segment_id", None) == id(segment):
+                self._window.set_current_question_text(
+                    cleaned,
+                    force=True,
+                    state="original",
+                    raw_text=cleaned,
+                    same_segment_update=True,
+                )
             self._window.set_question_follow_up_suggestions([])
 
     @staticmethod
@@ -4331,6 +4362,15 @@ class GhostMicApp:
                 )
             return
 
+        # Streaming normalization uses a NormalizedTranscriptSegment that is
+        # distinct from the TranscriptSegment object displayed in the panel.
+        # Capture the active question generation so callbacks can reject an
+        # older result without relying on Python object identity.
+        question_generation = (
+            getattr(self._window, "_active_question_generation", None)
+            if self._window else None
+        )
+
         try:
             from ghostmic.services.question_normalization_service import (
                 QuestionNormalizationWorker,
@@ -4343,7 +4383,7 @@ class GhostMicApp:
             )
             if hasattr(worker, "normalized_with_followups_ready"):
                 worker.normalized_with_followups_ready.connect(
-                    lambda normalized, follow_ups, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation: self._on_speaker_question_normalized(
+                    lambda normalized, follow_ups, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation, question_gen=question_generation: self._on_speaker_question_normalized(
                         seg,
                         normalized,
                         follow_up_questions=list(follow_ups or []),
@@ -4351,27 +4391,30 @@ class GhostMicApp:
                         auto_send_generation=auto_generation,
                         initial_recording_question=initial,
                         recording_question_generation=recording_generation,
+                        question_generation=question_gen,
                     )
                 )
             else:
                 worker.normalized_ready.connect(
-                    lambda normalized, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation: self._on_speaker_question_normalized(
+                    lambda normalized, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation, question_gen=question_generation: self._on_speaker_question_normalized(
                         seg,
                         normalized,
                         auto_send=auto_send,
                         auto_send_generation=auto_generation,
                         initial_recording_question=initial,
                         recording_question_generation=recording_generation,
+                        question_generation=question_gen,
                     )
                 )
             worker.normalization_error.connect(
-                lambda message, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation: self._on_speaker_question_normalization_error(
+                lambda message, seg=segment, auto_send=auto_send_after, auto_generation=auto_send_generation, initial=initial_recording_question, recording_generation=recording_question_generation, question_gen=question_generation: self._on_speaker_question_normalization_error(
                     seg,
                     message,
                     auto_send=auto_send,
                     auto_send_generation=auto_generation,
                     initial_recording_question=initial,
                     recording_question_generation=recording_generation,
+                    question_generation=question_gen,
                 )
             )
             worker.finished.connect(self._cleanup_question_normalization_worker)
@@ -4416,8 +4459,22 @@ class GhostMicApp:
         auto_send_generation: Optional[int] = None,
         initial_recording_question: bool = False,
         recording_question_generation: Optional[int] = None,
+        question_generation: Optional[int] = None,
     ) -> None:
         from ghostmic.utils.text_processing import clean_text, ensure_question_format
+
+        if self._window and question_generation is not None:
+            active_generation = getattr(self._window, "_active_question_generation", None)
+            if active_generation != question_generation:
+                self._logger.debug(
+                    "Skipping stale speaker normalization result: generation=%s current=%s",
+                    question_generation,
+                    active_generation,
+                )
+                self._window.transcript_panel.set_segment_normalization_busy(
+                    segment, False, ""
+                )
+                return
 
         if initial_recording_question and recording_question_generation is not None:
             if int(recording_question_generation) != int(
@@ -4455,6 +4512,10 @@ class GhostMicApp:
             self._initial_recording_question_consumed = True
 
         segment_source = str(getattr(segment, "source", "")).strip().lower() or "speaker"
+        raw_question_for_display = (
+            str(getattr(self._window, "_latest_raw_question_text", "") or "").strip()
+            if self._window else ""
+        ) or str(getattr(segment, "raw_stt_text", "") or getattr(segment, "text", "")).strip()
         normalized = ensure_question_format(clean_text(str(normalized_text or "")))
         if not normalized:
             normalized = ensure_question_format(
@@ -4521,7 +4582,16 @@ class GhostMicApp:
                 break
 
         if self._window:
-            self._window.transcript_panel.set_segment_text(segment, normalized)
+            self._window.transcript_panel.set_segment_text(
+                segment, normalized, update_primary=False, normalized=True
+            )
+            self._window.set_current_question_text(
+                normalized,
+                force=True,
+                state="normalized",
+                raw_text=raw_question_for_display,
+                expected_raw_text=raw_question_for_display,
+            )
             self._window.transcript_panel.set_segment_normalization_busy(
                 segment,
                 False,
@@ -4530,7 +4600,6 @@ class GhostMicApp:
             self._window.set_question_follow_up_suggestions(cleaned_follow_ups)
             if auto_send:
                 self._window.set_question_lock_enabled(True)
-                self._window.set_current_question_text(normalized, force=True)
                 self._window.controls.set_status(
                     "Question detected. Generating response…", "#58a6ff"
                 )
@@ -4566,8 +4635,26 @@ class GhostMicApp:
         auto_send_generation: Optional[int] = None,
         initial_recording_question: bool = False,
         recording_question_generation: Optional[int] = None,
+        question_generation: Optional[int] = None,
     ) -> None:
         from ghostmic.utils.text_processing import clean_text
+
+        if self._window and question_generation is not None:
+            active_generation = getattr(self._window, "_active_question_generation", None)
+            if active_generation != question_generation:
+                self._logger.debug(
+                    "Skipping stale speaker normalization error: generation=%s current=%s",
+                    question_generation,
+                    active_generation,
+                )
+                self._window.transcript_panel.set_segment_normalization_busy(
+                    segment, False, ""
+                )
+                return
+        raw_question_for_display = (
+            str(getattr(self._window, "_latest_raw_question_text", "") or "").strip()
+            if self._window else ""
+        ) or str(getattr(segment, "raw_stt_text", "") or getattr(segment, "text", "")).strip()
 
         if initial_recording_question and recording_question_generation is not None:
             if int(recording_question_generation) != int(
@@ -4604,6 +4691,20 @@ class GhostMicApp:
         segment_id = str(getattr(segment, "segment_id", "")).strip()
         self._logger.warning("Question normalization failed: %s", message)
         if self._window:
+            original_question = clean_text(
+                str(getattr(segment, "raw_stt_text", "") or getattr(segment, "text", ""))
+            )
+            if original_question:
+                current_raw = str(
+                    getattr(self._window, "_latest_raw_question_text", "") or original_question
+                )
+                self._window.set_current_question_text(
+                    original_question,
+                    force=True,
+                    state="failed",
+                    raw_text=current_raw,
+                    expected_raw_text=current_raw,
+                )
             self._window.set_question_follow_up_suggestions([])
             self._window.transcript_panel.set_segment_normalization_busy(
                 segment,
@@ -4662,7 +4763,13 @@ class GhostMicApp:
             self._prime_ai_context_with_question(segment, fallback_question)
             if self._window:
                 self._window.set_question_lock_enabled(True)
-                self._window.set_current_question_text(fallback_question, force=True)
+                self._window.set_current_question_text(
+                    fallback_question,
+                    force=True,
+                    state="failed",
+                    raw_text=raw_question_for_display or fallback_question,
+                    expected_raw_text=raw_question_for_display or None,
+                )
                 self._window.controls.set_status(
                     "Normalization failed. Generating from transcript…", "#f0883e"
                 )
@@ -4717,7 +4824,9 @@ class GhostMicApp:
         )
 
         if self._window:
-            self._window.transcript_panel.set_segment_text(segment, question)
+            self._window.transcript_panel.set_segment_text(
+                segment, question, update_primary=False
+            )
             self._window.transcript_panel.set_segment_normalization_busy(
                 segment,
                 False,

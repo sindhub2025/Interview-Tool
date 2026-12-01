@@ -18,12 +18,9 @@ import sys
 from typing import Optional
 
 from PyQt6.QtCore import (
-    QEasingCurve,
     QEvent,
     QObject,
     QPoint,
-    QParallelAnimationGroup,
-    QPropertyAnimation,
     QRect,
     QSize,
     Qt,
@@ -77,6 +74,7 @@ logger = get_logger(__name__)
 RESIZE_MARGIN = 12  # pixels from edge that trigger resize
 QWIDGETSIZE_MAX = 16_777_215  # Qt maximum widget dimension
 QUESTION_EDITOR_MAX_HEIGHT = 120
+QUESTION_EDITOR_MIN_HEIGHT = 48
 QUESTION_PANE_MAX_HEIGHT = 180
 
 FOLLOW_UP_BUTTON_STYLE = (
@@ -364,22 +362,33 @@ class MainWindow(QMainWindow):
         self._camera_overlay_active = False
         self._active_workspace = "standard"
         self._qa_revealed = False
-        self._qa_animation: QParallelAnimationGroup | None = None
         self._expanded_window_size = QSize(420, 650)
         self._collapsed_window_height = 108
         self._latest_question_text = ""
+        self._latest_raw_question_text = ""
+        self._latest_normalized_question_text = ""
+        self._question_state = "empty"
+        self._active_question_segment_id: int | None = None
+        self._active_question_generation = 0
         self._question_history: list[str] = []
         self._question_text_locked = False
         self._question_follow_up_suggestions: list[str] = []
-        self._follow_up_collapsed = False
+        self._follow_up_collapsed = True
+        self._queued_questions_collapsed = True
         self._queued_normalized_questions: list[str] = []
         self._queued_question_segment_ids: list[str] = []
         self._queued_question_statuses: list[str] = []
         self._follow_up_buttons: list[QPushButton] = []
+        self._follow_up_button_labels: list[QLabel] = []
         self._follow_up_header: QToolButton | None = None
         self._follow_up_container: QWidget | None = None
         self._follow_up_status_label: QLabel | None = None
-        self._queued_questions_header: QLabel | None = None
+        self._queued_questions_header: QToolButton | None = None
+        self._question_title_label: QLabel | None = None
+        self._question_status_label: QLabel | None = None
+        self._question_history_header: QToolButton | None = None
+        self._question_history_container: QWidget | None = None
+        self._question_history_display: QPlainTextEdit | None = None
         self._queued_questions_container: QWidget | None = None
         self._queued_question_labels: list[QLabel] = []
         self._queued_question_send_buttons: list[QPushButton] = []
@@ -551,7 +560,9 @@ class MainWindow(QMainWindow):
         # Hidden transcript store remains wired for app logic; the visible Q&A
         # view mirrors its latest speaker question.
         self.transcript_panel = TranscriptPanel(self._root)
-        self.transcript_panel.latest_question_changed.connect(self._set_question_text)
+        self.transcript_panel.active_question_changed.connect(
+            self._on_transcript_question_changed
+        )
         self.transcript_panel.hide()
 
         self._qa_container = QWidget()
@@ -589,11 +600,23 @@ class MainWindow(QMainWindow):
         question_layout.setContentsMargins(12, 10, 12, 10)
         question_layout.setSpacing(6)
 
-        question_title = QLabel("Question")
-        question_title.setStyleSheet(
-            "color: #7ee787; font-size: 10pt; font-weight: 700;"
+        question_header = QWidget()
+        question_header_layout = QHBoxLayout(question_header)
+        question_header_layout.setContentsMargins(0, 0, 0, 0)
+        question_header_layout.setSpacing(8)
+        question_title = QLabel("Recognized Question")
+        question_title.setStyleSheet("color: #e6edf3; font-size: 10pt; font-weight: 700;")
+        self._question_title_label = question_title
+        question_header_layout.addWidget(question_title)
+        question_status = QLabel("Normalizing…")
+        question_status.setStyleSheet(
+            "color: #d29922; background: rgba(210,153,34,0.12); "
+            "border-radius: 8px; padding: 2px 7px; font-size: 8pt; font-weight: 700;"
         )
-        question_layout.addWidget(question_title)
+        self._question_status_label = question_status
+        question_header_layout.addWidget(question_status)
+        question_header_layout.addStretch(1)
+        question_layout.addWidget(question_header)
 
         self._question_text = QPlainTextEdit()
         self._question_text.setObjectName("question_text")
@@ -609,7 +632,9 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
         )
         self._question_text.setMinimumWidth(0)
-        self._question_text.setMinimumHeight(0)
+        # Keep the active question readable when the splitter also shows
+        # history, queued questions, and follow-up section headers.
+        self._question_text.setMinimumHeight(QUESTION_EDITOR_MIN_HEIGHT)
         self._question_text.setMaximumHeight(QUESTION_EDITOR_MAX_HEIGHT)
         self._question_text.setLineWrapMode(
             QPlainTextEdit.LineWrapMode.WidgetWidth
@@ -618,14 +643,45 @@ class MainWindow(QMainWindow):
             "QPlainTextEdit#question_text {"
             " background: transparent;"
             " color: #e6edf3;"
-            " font-size: 11pt;"
+            " font-size: 12pt;"
             " padding: 0px;"
             "}"
         )
         question_layout.addWidget(self._question_text, 1)
 
+        history_header = QToolButton()
+        history_header.setText("Previous Questions (0)")
+        history_header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        history_header.setArrowType(Qt.ArrowType.RightArrow)
+        history_header.setAutoRaise(True)
+        history_header.setCursor(Qt.CursorShape.PointingHandCursor)
+        history_header.clicked.connect(self._toggle_question_history)
+        history_header.setStyleSheet(
+            "QToolButton { color: #8b949e; font-size: 8.5pt; padding: 0; border: none; text-align: left; }"
+            "QToolButton:hover { color: #c9d1d9; } QToolButton:focus { border: 1px solid #58a6ff; }"
+        )
+        history_header.hide()
+        self._question_history_header = history_header
+        question_layout.addWidget(history_header)
+        history_container = QWidget()
+        history_layout = QVBoxLayout(history_container)
+        history_layout.setContentsMargins(8, 2, 0, 2)
+        history_layout.setSpacing(0)
+        history_display = QPlainTextEdit()
+        history_display.setReadOnly(True)
+        history_display.setMaximumHeight(75)
+        history_display.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        history_display.setStyleSheet(
+            "QPlainTextEdit { background: transparent; border: none; color: #8b949e; font-size: 9pt; }"
+        )
+        self._question_history_display = history_display
+        history_layout.addWidget(history_display)
+        history_container.hide()
+        self._question_history_container = history_container
+        question_layout.addWidget(history_container)
+
         follow_up_header = QToolButton()
-        follow_up_header.setText("Likely Follow-Up Questions")
+        follow_up_header.setText("Follow-up Questions (0)")
         follow_up_header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         follow_up_header.setArrowType(Qt.ArrowType.DownArrow)
         follow_up_header.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -637,6 +693,7 @@ class MainWindow(QMainWindow):
             " padding: 0px; border: none; text-align: left;"
             "}"
             "QToolButton:hover { color: #a5d6ff; }"
+            "QToolButton:focus { border: 1px solid #58a6ff; border-radius: 3px; }"
         )
         follow_up_header.hide()
         self._follow_up_header = follow_up_header
@@ -647,7 +704,7 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         follow_up_container.setMinimumHeight(0)
-        follow_up_container.setMaximumHeight(96)
+        follow_up_container.setMaximumHeight(150)
         follow_up_layout = QVBoxLayout(follow_up_container)
         follow_up_layout.setContentsMargins(0, 0, 0, 0)
         follow_up_layout.setSpacing(3)
@@ -660,8 +717,19 @@ class MainWindow(QMainWindow):
                 QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
             )
             button.setMinimumWidth(0)
-            button.setMinimumHeight(26)
+            button.setMinimumHeight(30)
             button.setStyleSheet(FOLLOW_UP_BUTTON_STYLE)
+            button_layout = QHBoxLayout(button)
+            button_layout.setContentsMargins(10, 5, 10, 5)
+            button_label = QLabel("")
+            button_label.setWordWrap(True)
+            button_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            button_label.setStyleSheet(
+                "color: #e6f3ff; font-size: 10pt; font-weight: 600; background: transparent;"
+            )
+            button_layout.addWidget(button_label)
+            button.setProperty("suggestionText", "")
+            self._follow_up_button_labels.append(button_label)
             button.clicked.connect(
                 lambda _checked=False, idx=index: self._on_follow_up_clicked(idx)
             )
@@ -681,9 +749,16 @@ class MainWindow(QMainWindow):
         self._follow_up_status_label = follow_up_status
         question_layout.addWidget(follow_up_status)
 
-        queued_header = QLabel("Normalized Segments")
+        queued_header = QToolButton()
+        queued_header.setText("Other Detected Questions (0)")
+        queued_header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        queued_header.setArrowType(Qt.ArrowType.RightArrow)
+        queued_header.setAutoRaise(True)
+        queued_header.setCursor(Qt.CursorShape.PointingHandCursor)
+        queued_header.clicked.connect(self._toggle_queued_questions_visibility)
         queued_header.setStyleSheet(
-            "color: #f2cc60; font-size: 9.5pt; font-weight: 800;"
+            "QToolButton { color: #8b949e; font-size: 8.5pt; font-weight: 600; padding: 0; border: none; text-align: left; }"
+            "QToolButton:hover { color: #c9d1d9; } QToolButton:focus { border: 1px solid #58a6ff; border-radius: 3px; }"
         )
         queued_header.hide()
         self._queued_questions_header = queued_header
@@ -833,15 +908,20 @@ class MainWindow(QMainWindow):
     def _target_question_height(self, available_height: int) -> int:
         """Return a content-aware question-pane height that preserves answer space."""
         doc_height = int(self._question_text.document().size().height() or 0)
-        follow_up_height = 0
-        if self._question_follow_up_suggestions:
-            follow_up_height = 34 + (len(self._question_follow_up_suggestions) * 36)
-        if self._follow_up_status_label is not None and self._follow_up_status_label.text().strip():
-            follow_up_height += 22
-        queue_height = 0
-        if self._queued_normalized_questions:
-            queue_height = 30 + (len(self._queued_normalized_questions) * 44)
-        natural_height = doc_height + 62 + follow_up_height + queue_height  # title row + frame padding
+        follow_up_height = 30 if self._question_follow_up_suggestions else 0
+        if self._question_follow_up_suggestions and not self._follow_up_collapsed:
+            follow_up_height += sum(
+                max(30, label.sizeHint().height())
+                for label in self._follow_up_button_labels[:len(self._question_follow_up_suggestions)]
+            )
+        history_height = 26 if self._question_history else 0
+        if self._question_history and self._question_history_container and self._question_history_container.isVisible():
+            history_height += min(75, max(24, len(self._question_history) * 24))
+        queue_height = 30 if self._queued_normalized_questions else 0
+        if self._queued_normalized_questions and not self._queued_questions_collapsed:
+            queue_height += len(self._queued_normalized_questions) * 44
+        editor_height = max(doc_height, QUESTION_EDITOR_MIN_HEIGHT)
+        natural_height = editor_height + 68 + follow_up_height + history_height + queue_height
 
         # Keep the AI panel dominant when speaker question is visible.
         ai_min_height = min(
@@ -857,14 +937,36 @@ class MainWindow(QMainWindow):
         return max(question_min, min(question_max, natural_height))
 
     def _toggle_follow_up_visibility(self) -> None:
+        if not self._question_follow_up_suggestions:
+            return
         self._follow_up_collapsed = not self._follow_up_collapsed
-        if self._follow_up_header is not None:
-            self._follow_up_header.setArrowType(
-                Qt.ArrowType.RightArrow
-                if self._follow_up_collapsed
-                else Qt.ArrowType.DownArrow
-            )
         self._update_follow_up_visibility()
+        if self._qa_revealed:
+            QTimer.singleShot(0, self._apply_splitter_proportions)
+
+    def _toggle_question_history(self) -> None:
+        if not self._question_history:
+            return
+        visible = not bool(self._question_history_container and self._question_history_container.isVisible())
+        if self._question_history_header is not None:
+            self._question_history_header.setArrowType(
+                Qt.ArrowType.DownArrow if visible else Qt.ArrowType.RightArrow
+            )
+        if self._question_history_container is not None:
+            self._question_history_container.setVisible(visible)
+        if self._qa_revealed:
+            QTimer.singleShot(0, self._apply_splitter_proportions)
+
+    def _toggle_queued_questions_visibility(self) -> None:
+        if not self._queued_normalized_questions:
+            return
+        self._queued_questions_collapsed = not self._queued_questions_collapsed
+        if self._queued_questions_header is not None:
+            self._queued_questions_header.setArrowType(
+                Qt.ArrowType.RightArrow
+                if self._queued_questions_collapsed else Qt.ArrowType.DownArrow
+            )
+        self._update_queued_questions_visibility()
         if self._qa_revealed:
             QTimer.singleShot(0, self._apply_splitter_proportions)
 
@@ -909,30 +1011,122 @@ class MainWindow(QMainWindow):
         )
         self.resize(collapsed_width, collapsed_height)
 
-    def _set_question_text(self, text: str, *, force: bool = False) -> None:
+    def _on_transcript_question_changed(
+        self,
+        segment,
+        text: str,
+        is_new_segment: bool,
+        normalized: bool,
+    ) -> None:
+        if segment is None and not str(text or "").strip():
+            self._active_question_segment_id = None
+            self._active_question_generation += 1
+            self._set_question_text("", force=True, state="empty")
+            return
+        segment_id = id(segment)
+        if is_new_segment:
+            self._active_question_segment_id = segment_id
+            self._active_question_generation += 1
+        elif self._active_question_segment_id is not None and segment_id != self._active_question_segment_id:
+            return
+
+        if normalized:
+            self._set_question_text(
+                text,
+                force=True,
+                state="normalized",
+                raw_text=self._latest_raw_question_text or text,
+            )
+        else:
+            self._set_question_text(
+                text,
+                force=is_new_segment,
+                state="original",
+                raw_text=text,
+                same_segment_update=not is_new_segment,
+                force_new_question=is_new_segment,
+            )
+
+    def _set_question_text(
+        self,
+        text: str,
+        *,
+        force: bool = False,
+        state: str = "original",
+        raw_text: str | None = None,
+        expected_raw_text: str | None = None,
+        same_segment_update: bool = False,
+        force_new_question: bool = False,
+    ) -> None:
         if self._question_text_locked and not force:
             return
 
-        previous_text = self._latest_question_text
-        self._latest_question_text = str(text or "").strip()
-        if self._latest_question_text != previous_text:
-            self.clear_follow_up_status()
+        display_text = str(text or "").strip()
+        state = state if state in {"original", "normalized", "failed", "empty"} else "original"
+        if expected_raw_text is not None and self._canonical_question(expected_raw_text) != self._canonical_question(self._latest_raw_question_text):
+            return
 
-        if not self._latest_question_text:
+        if not display_text:
+            previous_raw = self._latest_raw_question_text
+            if previous_raw:
+                self._question_history.append(previous_raw)
+            self._latest_raw_question_text = ""
+            self._latest_normalized_question_text = ""
+            self._latest_question_text = ""
+            self._question_state = "empty"
+            self._active_question_segment_id = None
             self._question_history.clear()
-        elif not self._question_history:
-            self._question_history.append(self._latest_question_text)
-        elif self._canonical_question(self._question_history[-1]) == self._canonical_question(
-            self._latest_question_text
-        ):
-            self._question_history[-1] = self._latest_question_text
         else:
-            self._question_history.append(self._latest_question_text)
+            source_text = str(raw_text if raw_text is not None else display_text).strip()
+            source_key = self._canonical_question(source_text)
+            active_key = self._canonical_question(self._latest_raw_question_text)
+            is_new_question = bool(
+                source_key
+                and not same_segment_update
+                and (force_new_question or source_key != active_key)
+            )
+            if is_new_question:
+                if self._latest_raw_question_text and active_key != source_key:
+                    self._question_history.append(self._latest_raw_question_text)
+                    self._question_history = self._question_history[-20:]
+                self._question_follow_up_suggestions = []
+                for button, label in zip(self._follow_up_buttons, self._follow_up_button_labels):
+                    button.setProperty("suggestionText", "")
+                    label.clear()
+                    button.hide()
+                self._follow_up_collapsed = True
+                self.clear_follow_up_status()
+                self._latest_raw_question_text = source_text
+            elif source_text and not self._latest_raw_question_text:
+                self._latest_raw_question_text = source_text
+            elif same_segment_update and source_text:
+                self._latest_raw_question_text = source_text
 
-        self._question_text.setPlainText("\n\n".join(self._question_history))
+            self._latest_question_text = display_text
+            self._question_state = state
+            if state == "normalized":
+                self._latest_normalized_question_text = display_text
+            elif state in {"original", "failed"}:
+                self._latest_normalized_question_text = ""
+
+        self._update_question_header()
+        if self._question_history_display is not None:
+            self._question_history_display.setPlainText("\n\n".join(reversed(self._question_history)))
+        if self._question_history_header is not None:
+            self._question_history_header.setText(f"Previous Questions ({len(self._question_history)})")
+            self._question_history_header.setVisible(bool(self._question_history))
+        if not self._question_history:
+            if self._question_history_container is not None:
+                self._question_history_container.hide()
+            if self._question_history_header is not None:
+                self._question_history_header.setArrowType(Qt.ArrowType.RightArrow)
+
+        self._question_text.setPlainText(self._latest_question_text)
         if not self._latest_question_text:
             self._question_follow_up_suggestions = []
-            for button in self._follow_up_buttons:
+            for button, label in zip(self._follow_up_buttons, self._follow_up_button_labels):
+                button.setProperty("suggestionText", "")
+                label.clear()
                 button.hide()
         self._update_follow_up_visibility()
         self._update_queued_questions_visibility()
@@ -946,8 +1140,54 @@ class MainWindow(QMainWindow):
         if self._qa_revealed:
             QTimer.singleShot(0, self._apply_splitter_proportions)
 
-    def set_current_question_text(self, text: str, *, force: bool = False) -> None:
-        self._set_question_text(text, force=force)
+    def _update_question_header(self) -> None:
+        if self._question_title_label is None or self._question_status_label is None:
+            return
+        if self._question_state == "normalized":
+            self._question_title_label.setText("Normalized Question")
+            self._question_status_label.setText("Normalized")
+            self._question_status_label.setStyleSheet(
+                "color: #3fb950; background: rgba(63,185,80,0.14); border-radius: 8px; "
+                "padding: 2px 7px; font-size: 8pt; font-weight: 700;"
+            )
+        elif self._question_state == "failed":
+            self._question_title_label.setText("Original Transcript")
+            self._question_status_label.setText("Normalization failed")
+            self._question_status_label.setStyleSheet(
+                "color: #d29922; background: rgba(210,153,34,0.14); border-radius: 8px; "
+                "padding: 2px 7px; font-size: 8pt; font-weight: 700;"
+            )
+        elif self._question_state == "empty":
+            self._question_title_label.setText("Question")
+            self._question_status_label.clear()
+        else:
+            self._question_title_label.setText("Recognized Question")
+            self._question_status_label.setText("Normalizing…")
+            self._question_status_label.setStyleSheet(
+                "color: #d29922; background: rgba(210,153,34,0.12); border-radius: 8px; "
+                "padding: 2px 7px; font-size: 8pt; font-weight: 700;"
+            )
+
+    def set_current_question_text(
+        self,
+        text: str,
+        *,
+        force: bool = False,
+        state: str = "normalized",
+        raw_text: str | None = None,
+        expected_raw_text: str | None = None,
+        same_segment_update: bool = False,
+        force_new_question: bool = False,
+    ) -> None:
+        self._set_question_text(
+            text,
+            force=force,
+            state=state,
+            raw_text=raw_text,
+            expected_raw_text=expected_raw_text,
+            same_segment_update=same_segment_update,
+            force_new_question=force_new_question,
+        )
 
     def set_question_lock_enabled(self, locked: bool) -> None:
         self._question_text_locked = bool(locked)
@@ -986,6 +1226,10 @@ class MainWindow(QMainWindow):
         self._queued_normalized_questions = [row[1] for row in rows]
         self._queued_question_segment_ids = [row[0] for row in rows]
         self._queued_question_statuses = [row[2] for row in rows]
+        if self._queued_questions_header is not None:
+            self._queued_questions_header.setText(
+                f"Other Detected Questions ({len(rows)})"
+            )
 
         for index, label in enumerate(self._queued_question_labels):
             button = self._queued_question_send_buttons[index]
@@ -1044,9 +1288,14 @@ class MainWindow(QMainWindow):
             self._follow_up_status_label.clear()
             self._follow_up_status_label.hide()
         for button in self._follow_up_buttons:
-            if button.isVisible():
+            if not button.isHidden():
                 button.setEnabled(True)
                 button.setStyleSheet(FOLLOW_UP_BUTTON_STYLE)
+        for label in self._follow_up_button_labels:
+            label.setStyleSheet(
+                "color: #e6f3ff; font-size: 10pt; font-weight: 600; background: transparent;"
+            )
+        self._update_follow_up_visibility()
 
     def show_follow_up_sent_confirmation(self, question: str) -> None:
         cleaned = " ".join(str(question or "").split()).strip()
@@ -1059,11 +1308,16 @@ class MainWindow(QMainWindow):
 
         target = self._canonical_question(cleaned)
         for button in self._follow_up_buttons:
-            if not button.isVisible():
+            if button.isHidden():
                 continue
-            if self._canonical_question(button.text()) == target:
+            suggestion = str(button.property("suggestionText") or "")
+            if self._canonical_question(suggestion) == target:
                 button.setStyleSheet(FOLLOW_UP_BUTTON_SENT_STYLE)
                 button.setEnabled(False)
+                index = self._follow_up_buttons.index(button)
+                self._follow_up_button_labels[index].setStyleSheet(
+                    "color: #c7ffd3; font-size: 10pt; font-weight: 700; background: transparent;"
+                )
             else:
                 button.setEnabled(True)
                 button.setStyleSheet(FOLLOW_UP_BUTTON_STYLE)
@@ -1107,11 +1361,14 @@ class MainWindow(QMainWindow):
 
         for index, button in enumerate(self._follow_up_buttons):
             if index < len(cleaned_questions):
-                button.setText(cleaned_questions[index])
+                button.setProperty("suggestionText", cleaned_questions[index])
+                self._follow_up_button_labels[index].setText(cleaned_questions[index])
                 button.setEnabled(True)
                 button.setStyleSheet(FOLLOW_UP_BUTTON_STYLE)
                 button.show()
             else:
+                button.setProperty("suggestionText", "")
+                self._follow_up_button_labels[index].clear()
                 button.hide()
 
         self._update_follow_up_visibility()
@@ -1126,12 +1383,18 @@ class MainWindow(QMainWindow):
         visible = (
             self._qa_revealed
             and bool(self._latest_question_text)
-            and (
-                bool(self._question_follow_up_suggestions)
-                or bool(status_text)
-            )
+            and bool(self._question_follow_up_suggestions)
         )
         if self._follow_up_header is not None:
+            self._follow_up_header.setText(
+                f"Follow-up Questions ({len(self._question_follow_up_suggestions)})"
+                + (" · Sent" if status_text else "")
+            )
+            self._follow_up_header.setToolTip(status_text)
+            self._follow_up_header.setArrowType(
+                Qt.ArrowType.RightArrow
+                if self._follow_up_collapsed else Qt.ArrowType.DownArrow
+            )
             self._follow_up_header.setVisible(visible)
         if self._follow_up_container is not None:
             container_visible = (
@@ -1142,26 +1405,33 @@ class MainWindow(QMainWindow):
             self._follow_up_container.setVisible(container_visible)
             if container_visible:
                 button_count = min(3, len(self._question_follow_up_suggestions))
-                content_height = (button_count * 26) + max(0, button_count - 1) * 3
+                content_height = (button_count * 30) + max(0, button_count - 1) * 3
                 self._follow_up_container.setMinimumHeight(content_height)
             else:
                 self._follow_up_container.setMinimumHeight(0)
         if self._follow_up_status_label is not None:
-            self._follow_up_status_label.setVisible(
-                visible and not self._follow_up_collapsed and bool(status_text)
-            )
+            self._follow_up_status_label.hide()
 
     def _update_queued_questions_visibility(self) -> None:
         visible = self._qa_revealed and bool(self._queued_normalized_questions)
         if self._queued_questions_header is not None:
             self._queued_questions_header.setVisible(visible)
+            self._queued_questions_header.setText(
+                f"Other Detected Questions ({len(self._queued_normalized_questions)})"
+            )
+            self._queued_questions_header.setArrowType(
+                Qt.ArrowType.RightArrow
+                if self._queued_questions_collapsed else Qt.ArrowType.DownArrow
+            )
         if self._queued_questions_container is not None:
-            self._queued_questions_container.setVisible(visible)
+            self._queued_questions_container.setVisible(
+                visible and not self._queued_questions_collapsed
+            )
 
     def _on_follow_up_clicked(self, index: int) -> None:
         if index < 0 or index >= len(self._question_follow_up_suggestions):
             return
-        selected = self._question_follow_up_suggestions[index].strip()
+        selected = str(self._follow_up_buttons[index].property("suggestionText") or "").strip()
         if selected:
             self.show_follow_up_sent_confirmation(selected)
             self.suggested_follow_up_selected.emit(selected)
@@ -1218,43 +1488,9 @@ class MainWindow(QMainWindow):
         self._qa_revealed = True
         self._update_follow_up_visibility()
         self._update_queued_questions_visibility()
-        start_geometry = self.geometry()
         target_geometry = self._target_expanded_geometry()
-        target_content_height = max(
-            260,
-            target_geometry.height() - self._controls.height() - 10,
-        )
-
-        if self._qa_animation is not None:
-            self._qa_animation.stop()
-
-        self._qa_container.setMaximumHeight(0)
-
-        group = QParallelAnimationGroup(self)
-        geometry_animation = QPropertyAnimation(self, b"geometry", group)
-        geometry_animation.setDuration(240)
-        geometry_animation.setStartValue(start_geometry)
-        geometry_animation.setEndValue(target_geometry)
-        geometry_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        content_animation = QPropertyAnimation(self._qa_container, b"maximumHeight", group)
-        content_animation.setDuration(240)
-        content_animation.setStartValue(0)
-        content_animation.setEndValue(target_content_height)
-        content_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        group.addAnimation(geometry_animation)
-        group.addAnimation(content_animation)
-        group.finished.connect(
-            lambda: self._finish_qa_reveal(target_geometry)
-        )
-        self._qa_animation = group
-        group.start()
-
-    def _finish_qa_reveal(self, target_geometry: QRect) -> None:
-        self.setGeometry(target_geometry)
         self._qa_container.setMaximumHeight(QWIDGETSIZE_MAX)
-        self._qa_animation = None
+        self.setGeometry(target_geometry)
         QTimer.singleShot(0, self._apply_splitter_proportions)
 
     def _install_resize_event_filters(self) -> None:
@@ -1411,6 +1647,13 @@ class MainWindow(QMainWindow):
         if getattr(self, "_quit_shortcut", None):
             self._quit_shortcut.setKey(QKeySequence(hotkey_quit))
         ui = config.get("ui", {})
+        try:
+            from ghostmic.ui.teleprompter_preferences import TeleprompterPreferences
+            self.ai_panel.set_shared_preferences(
+                TeleprompterPreferences.load_from_config(config)
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning("Could not apply teleprompter preferences: %s", exc)
         self.setWindowOpacity(ui.get("opacity", 0.95))
         self._expanded_window_size = QSize(
             max(420, int(ui.get("window_width", 420) or 420)),
@@ -1454,6 +1697,10 @@ class MainWindow(QMainWindow):
     def set_api_status(self, connected: bool, backend: str = "Groq") -> None:
         """Update API connection status indicator."""
         self._controls.set_api_status(connected, backend)
+
+    def set_whisper_ready(self, ready: bool) -> None:
+        """Update local Whisper model readiness indicator."""
+        self._controls.set_whisper_ready(ready)
 
     def focus_dictation_target(self) -> bool:
         """Focus hidden text input so Win+H dictation inserts text into this app."""

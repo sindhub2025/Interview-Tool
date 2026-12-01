@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
+from ghostmic.domain import TranscriptSegment
 from ghostmic.ui.main_window import MainWindow
 
 
@@ -29,6 +32,19 @@ class _NoResizeRatioMainWindow(MainWindow):
 def _load_config() -> dict:
     config_path = Path(__file__).resolve().parents[1] / "ghostmic" / "config.json"
     return copy.deepcopy(json.loads(config_path.read_text(encoding="utf-8")))
+
+
+@pytest.fixture(autouse=True)
+def _close_main_windows_after_test():
+    yield
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in app.topLevelWidgets():
+        if isinstance(widget, MainWindow):
+            widget.close()
+            widget.deleteLater()
+    app.processEvents()
 
 
 def test_splitter_proportions_are_applied_after_show() -> None:
@@ -128,7 +144,6 @@ def test_speaker_question_layout_preserves_majority_height_for_ai_panel() -> Non
 
     question_height, ai_height = window._splitter.sizes()
     total = max(1, question_height + ai_height)
-
     assert ai_height > question_height
     assert ai_height / total >= 0.70
     assert question_height <= 220
@@ -163,9 +178,17 @@ def test_follow_up_suggestions_are_limited_and_clickable() -> None:
     window.suggested_follow_up_selected.connect(emitted.append)
 
     visible_buttons = [btn for btn in window._follow_up_buttons if btn.isVisible()]
+    assert visible_buttons == []
+    assert window._follow_up_collapsed is True
+    assert window._follow_up_header is not None
+    assert window._follow_up_header.text() == "Follow-up Questions (3)"
+    window._follow_up_header.click()
+    for _ in range(5):
+        app.processEvents()
+    visible_buttons = [btn for btn in window._follow_up_buttons if btn.isVisible()]
     assert len(visible_buttons) == 3
 
-    second_text = visible_buttons[1].text()
+    second_text = str(visible_buttons[1].property("suggestionText"))
     assert second_text.endswith("?")
 
     visible_buttons[1].click()
@@ -174,8 +197,12 @@ def test_follow_up_suggestions_are_limited_and_clickable() -> None:
 
     assert emitted == [second_text]
     assert window._follow_up_status_label is not None
-    assert window._follow_up_status_label.isVisible() is True
-    assert "Sent to AI" in window._follow_up_status_label.text()
+    assert window._follow_up_header.text() == "Follow-up Questions (3) · Sent"
+    window._follow_up_header.click()
+    assert window._follow_up_container.isVisible() is False
+    assert "Sent to AI" in window._follow_up_header.toolTip()
+    window._follow_up_header.click()
+    assert window._follow_up_buttons[1].isEnabled() is False
 
 
 def test_main_question_panel_keeps_previous_questions_visible() -> None:
@@ -197,12 +224,17 @@ def test_main_question_panel_keeps_previous_questions_visible() -> None:
         app.processEvents()
 
     displayed_questions = window._question_text.toPlainText()
-    assert first_question in displayed_questions
+    assert first_question not in displayed_questions
     assert second_question in displayed_questions
+    assert window._question_title_label.text() == "Recognized Question"
+    assert window._question_history == [first_question]
+    assert window._question_history_header.isVisible() is True
+    window._question_history_header.click()
+    assert first_question in window._question_history_display.toPlainText()
     assert window._follow_up_header is not None
     assert window._follow_up_header.isVisible() is True
     assert window._follow_up_container is not None
-    assert window._follow_up_container.isVisible() is True
+    assert window._follow_up_container.isVisible() is False
 
 
 def test_follow_up_section_can_be_collapsed_and_reopened() -> None:
@@ -221,11 +253,15 @@ def test_follow_up_section_can_be_collapsed_and_reopened() -> None:
         app.processEvents()
 
     assert window._follow_up_container is not None
-    assert window._follow_up_container.isVisible() is True
-    assert window._follow_up_container.height() > 0
-    assert any(button.isVisible() for button in window._follow_up_buttons)
+    assert window._follow_up_container.isVisible() is False
+    assert all(not button.isVisible() for button in window._follow_up_buttons)
 
     assert window._follow_up_header is not None
+    window._follow_up_header.click()
+    for _ in range(5):
+        app.processEvents()
+
+    assert window._follow_up_container.isVisible() is True
     window._follow_up_header.click()
     for _ in range(5):
         app.processEvents()
@@ -236,6 +272,70 @@ def test_follow_up_section_can_be_collapsed_and_reopened() -> None:
         app.processEvents()
 
     assert window._follow_up_container.isVisible() is True
+
+
+def test_active_question_replaces_raw_text_and_exposes_normalization_state() -> None:
+    app = _qt_app()
+    assert app is not None
+
+    window = MainWindow(_load_config())
+    try:
+        raw = "Wut is your data quality approach"
+        normalized = "What is your approach to data quality?"
+        segment = TranscriptSegment(text=raw, source="speaker")
+        window.transcript_panel.add_segment(segment)
+        assert window._question_text.toPlainText() == raw
+        assert window._question_title_label.text() == "Recognized Question"
+        assert window._question_status_label.text() == "Normalizing…"
+
+        window.transcript_panel.set_segment_text(
+            segment, normalized, update_primary=False, normalized=True
+        )
+        assert window._question_text.toPlainText() == normalized
+        assert window._question_title_label.text() == "Normalized Question"
+        assert window._question_status_label.text() == "Normalized"
+        assert window._question_history == []
+        window.set_question_follow_up_suggestions(["What would you monitor next?"])
+        window._toggle_follow_up_visibility()
+        assert window._follow_up_collapsed is False
+
+        next_segment = TranscriptSegment(
+            text="How would you monitor data quality?", source="speaker"
+        )
+        window.transcript_panel.add_segment(next_segment)
+        assert window._question_text.toPlainText() == next_segment.text
+        assert window._question_history == [raw]
+        assert window._follow_up_collapsed is True
+        assert window._follow_up_header.isVisible() is False
+
+        window.set_current_question_text(
+            next_segment.text,
+            force=True,
+            state="failed",
+            raw_text=next_segment.text,
+        )
+        assert window._question_text.toPlainText() == next_segment.text
+        assert window._question_title_label.text() == "Original Transcript"
+        assert window._question_status_label.text() == "Normalization failed"
+    finally:
+        window.close()
+
+
+def test_stale_normalization_cannot_replace_a_newer_active_question() -> None:
+    app = _qt_app()
+    assert app is not None
+
+    window = MainWindow(_load_config())
+    window._set_question_text("What is the newer question?", force=True)
+    window.set_current_question_text(
+        "What was the older question?",
+        force=True,
+        state="normalized",
+        raw_text="What was the older question?",
+        expected_raw_text="What was the older question?",
+    )
+    assert window._question_text.toPlainText() == "What is the newer question?"
+    window.close()
 
 
 def test_long_question_wraps_without_horizontal_expansion() -> None:
@@ -298,6 +398,9 @@ def test_queued_normalized_questions_show_send_actions_and_respect_lock() -> Non
         ]
     )
     window._reveal_question_answer_area()
+    assert window._queued_questions_header.isVisible() is True
+    assert window._queued_questions_container.isVisible() is False
+    window._queued_questions_header.click()
     QTest.qWait(300)
     for _ in range(10):
         app.processEvents()

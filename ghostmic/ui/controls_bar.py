@@ -203,6 +203,41 @@ class APIStatusIndicator(QWidget):
         painter.drawText(16, 15, text)
 
 
+class WhisperStatusIndicator(QWidget):
+    """Compact local Whisper model readiness indicator."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(68, 20)
+        self._ready = False
+        self.setAccessibleName("Whisper model status")
+        self.set_status(False)
+
+    def set_status(self, ready: bool) -> None:
+        self._ready = bool(ready)
+        description = (
+            "Whisper model loaded. Ready to use."
+            if self._ready
+            else "Whisper model is not ready."
+        )
+        self.setAccessibleDescription(description)
+        self.setToolTip(description)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = ACCENT_GREEN if self._ready else ACCENT_RED
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(4, 6, 8, 8)
+        painter.setPen(QColor(color))
+        font = QFont()
+        font.setPointSize(8)
+        painter.setFont(font)
+        painter.drawText(17, 15, "Whisper")
+
+
 class ControlsBar(QWidget):
     """Top bar with recording controls in a two-row compact layout.
 
@@ -332,6 +367,9 @@ class ControlsBar(QWidget):
             0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         ))
 
+        self._whisper_status = WhisperStatusIndicator(self)
+        row2.addWidget(self._whisper_status)
+
         # API status (hidden state sink)
         self._api_status = APIStatusIndicator(self)
         self._api_status.setVisible(False)
@@ -430,6 +468,10 @@ class ControlsBar(QWidget):
         self._api_connected = connected
         self._api_backend = (backend.strip() if isinstance(backend, str) else backend) or "Groq"
         self._api_status.set_status(connected, backend)
+
+    def set_whisper_ready(self, ready: bool) -> None:
+        """Update the local Whisper model readiness indicator."""
+        self._whisper_status.set_status(ready)
 
     def set_screen_analysis_busy(self, busy: bool) -> None:
         """Disable the screenshot action while a request is in flight."""

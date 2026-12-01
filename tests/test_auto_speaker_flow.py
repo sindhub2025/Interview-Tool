@@ -334,6 +334,61 @@ def test_initial_recording_question_completion_clears_pending_state():
     assert segment.text == "Can you explain your retry and circuit breaker strategy?"
 
 
+def test_manual_and_auto_normalization_replace_the_active_question_in_the_window():
+    class _PanelStub:
+        def set_segment_text(self, segment, text, **kwargs):
+            self.updated_text = text
+            self.update_options = kwargs
+
+        def set_segment_normalization_busy(self, *args, **kwargs):
+            return None
+
+    class _WindowStub:
+        def __init__(self, segment):
+            self._active_question_segment_id = id(segment)
+            self._latest_raw_question_text = segment.text
+            self.transcript_panel = _PanelStub()
+            self.controls = SimpleNamespace(set_status=lambda *args: None)
+            self.ai_panel = SimpleNamespace(show_thinking=lambda *args: None)
+            self.set_calls = []
+
+        def set_current_question_text(self, text, **kwargs):
+            self.set_calls.append((text, kwargs))
+
+        def set_question_follow_up_suggestions(self, questions):
+            self.follow_ups = list(questions)
+
+        def set_question_lock_enabled(self, locked):
+            self.question_locked = locked
+
+    for auto_send in (False, True):
+        app = _app_for_normalization_callbacks()
+        raw = "Wut is your retry strategy"
+        segment = TranscriptSegment(text=raw, source="speaker")
+        window = _WindowStub(segment)
+        app._window = window
+        app._auto_speaker_silence_generation = 3
+
+        app._on_speaker_question_normalized(
+            segment,
+            "What is your retry strategy",
+            follow_up_questions=["How do you tune the retry delay?"],
+            auto_send=auto_send,
+            auto_send_generation=3 if auto_send else None,
+        )
+
+        assert len(window.set_calls) == 1
+        displayed, options = window.set_calls[0]
+        assert displayed == "What is your retry strategy?"
+        assert options["state"] == "normalized"
+        assert options["raw_text"] == raw
+        assert options["expected_raw_text"] == raw
+        assert window.transcript_panel.update_options == {
+            "update_primary": False,
+            "normalized": True,
+        }
+
+
 def test_register_normalized_segment_keeps_question_format_for_queueing():
     app = _app_for_normalization_callbacks()
     app._recording_active = False
